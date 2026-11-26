@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Extraction jobs</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f6f7;
+    --surface: #ffffff;
+    --ink: #17222b;
+    --muted: #5d6b76;
+    --line: #d9e0e4;
+    --c-completed: #1f7a6b;
+    --c-in_progress: #2f6db5;
+    --c-pending: #8795a1;
+    --c-cancelled: #b9852c;
+    --c-failed: #b4443a;
+    --accent: #2f6db5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11181d;
+      --surface: #182128;
+      --ink: #e7edf1;
+      --muted: #94a3ae;
+      --line: #2b3943;
+      --c-completed: #3cb39f;
+      --c-in_progress: #6a9fe0;
+      --c-pending: #7d8b97;
+      --c-cancelled: #d9a54a;
+      --c-failed: #e0786d;
+      --accent: #6a9fe0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.5;
+  }
+  main { max-width: 960px; margin: 0 auto; padding: 48px 24px 72px; }
+  h1 { margin: 0 0 6px; font-size: 2rem; font-weight: 600; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 4px; font-size: 1.05rem; font-weight: 600; }
+  .summary { margin: 0; color: var(--muted); max-width: 60ch; }
+  .summary strong { color: var(--ink); font-weight: 600; }
+
+  .status { margin: 36px 0 48px; }
+  .status-bar {
+    display: flex; height: 44px; gap: 2px;
+    border-radius: 6px; overflow: hidden; background: var(--line);
+  }
+  .status-bar span { display: block; min-width: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 14px 0 0; padding: 0; list-style: none; }
+  .legend li { display: flex; align-items: center; gap: 8px; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+  .legend b { font-weight: 600; }
+  .legend .name { color: var(--muted); }
+
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 40px; }
+  section.chart { border-top: 1px solid var(--line); padding-top: 18px; }
+  section.chart p { margin: 0 0 16px; color: var(--muted); font-size: 0.92rem; }
+  .canvas-wrap { position: relative; height: 280px; }
+
+  .notice {
+    padding: 24px; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 6px; max-width: 62ch;
+  }
+  .notice p { margin: 0 0 8px; }
+  .notice p:last-child { margin: 0; color: var(--muted); }
+  code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
+  [hidden] { display: none !important; }
+  a { color: var(--accent); }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 480px) { main { padding: 32px 16px 56px; } .charts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Extraction jobs</h1>
+    <p class="summary" id="summary">Loading job data.</p>
+  </header>
+
+  <div class="notice" id="empty" hidden>
+    <p>No extraction jobs yet.</p>
+    <p>Start one with <code>POST /api/v1/scan/start</code>, or load sample data with <code>python manage.py seed_demo</code>. API docs are at <a href="/api/docs/">/api/docs/</a>.</p>
+  </div>
+
+  <div class="notice" id="error" hidden>
+    <p>The dashboard could not load its data.</p>
+    <p id="error-detail">Check that the server is running, then reload the page.</p>
+  </div>
+
+  <div id="content" hidden>
+    <div class="status">
+      <div class="status-bar" id="status-bar" role="img"></div>
+      <ul class="legend" id="legend"></ul>
+    </div>
+
+    <div class="charts">
+      <section class="chart">
+        <h2>Records per completed job</h2>
+        <p>The ten most recent completed jobs, oldest first.</p>
+        <div class="canvas-wrap"><canvas id="records-chart" aria-label="Bar chart of records per completed job" role="img"></canvas></div>
+      </section>
+      <section class="chart">
+        <h2>Top email domains</h2>
+        <p>Where the extracted contacts have their email addresses.</p>
+        <div class="canvas-wrap"><canvas id="domains-chart" aria-label="Bar chart of the most common email domains" role="img"></canvas></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script>
+  const STATUS_LABELS = {
+    completed: "Completed", in_progress: "In progress", pending: "Pending",
+    cancelled: "Cancelled", failed: "Failed",
+  };
+  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const $ = (id) => document.getElementById(id);
+
+  function formatDuration(seconds) {
+    if (seconds == null) return null;
+    const total = Math.round(seconds);
+    return total < 60 ? `${total} s` : `${Math.floor(total / 60)} min ${total % 60} s`;
+  }
+
+  async function getJSON(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
+    return response.json();
+  }
+
+  function renderStatus(byStatus, total) {
+    const bar = $("status-bar");
+    const legend = $("legend");
+    const parts = [];
+    Object.entries(byStatus).forEach(([key, count]) => {
+      const label = STATUS_LABELS[key] || key;
+      parts.push(`${count} ${label.toLowerCase()}`);
+      if (count > 0) {
+        const seg = document.createElement("span");
+        seg.style.flex = String(count);
+        seg.style.background = css(`--c-${key}`);
+        seg.title = `${label}: ${count}`;
+        bar.appendChild(seg);
+      }
+      const item = document.createElement("li");
+      item.innerHTML = `<span class="swatch" style="background:${css(`--c-${key}`)}"></span>` +
+        `<b>${count}</b><span class="name">${label}</span>`;
+      legend.appendChild(item);
+    });
+    bar.setAttribute("aria-label", `${total} jobs: ${parts.join(", ")}`);
+  }
+
+  function renderBar(canvasId, data, { horizontal = false } = {}) {
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const muted = css("--muted");
+    const grid = css("--line");
+    new Chart($(canvasId), {
+      type: "bar",
+      data: {
+        labels: data.labels,
+        datasets: [{ data: data.values, backgroundColor: css("--accent"), borderRadius: 3, maxBarThickness: 36 }],
+      },
+      options: {
+        indexAxis: horizontal ? "y" : "x",
+        maintainAspectRatio: false,
+        animation: reduceMotion ? false : { duration: 500 },
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { color: muted }, grid: { color: horizontal ? grid : "transparent" }, beginAtZero: true },
+          y: { ticks: { color: muted }, grid: { color: horizontal ? "transparent" : grid }, beginAtZero: true },
+        },
+      },
+    });
+  }
+
+  async function load() {
+    try {
+      const [stats, charts] = await Promise.all([
+        getJSON("/api/v1/jobs/statistics"),
+        getJSON("/api/v1/jobs/charts"),
+      ]);
+
+      if (stats.total_jobs === 0) {
+        $("summary").textContent = "Nothing has been extracted yet.";
+        $("empty").hidden = false;
+        return;
+      }
+
+      const average = formatDuration(stats.average_extraction_seconds);
+      $("summary").innerHTML =
+        `<strong>${stats.total_jobs}</strong> jobs have run and extracted <strong>${stats.total_records}</strong> records` +
+        (average ? `. A completed job takes <strong>${average}</strong> on average.` : ".");
+
+      $("content").hidden = false;
+      renderStatus(stats.jobs_by_status, stats.total_jobs);
+      renderBar("records-chart", charts.records_per_job);
+      renderBar("domains-chart", charts.top_email_domains, { horizontal: true });
+    } catch (err) {
+      $("summary").textContent = "Job data is unavailable.";
+      $("error-detail").textContent = String(err.message || err);
+      $("error").hidden = false;
+    }
+  }
+  load();
+</script>
+</body>
+</html>
